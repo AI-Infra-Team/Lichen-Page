@@ -1582,6 +1582,12 @@
         body: 'Ratio of active resident warps on a Streaming Multiprocessor (SM) to its hardware maximum (64 warps on Hopper). Heavy GEMM kernels consume 98–100% of registers, capping occupancy at 19–25%.',
         ex: '<b>High-register GEMM:</b> 12–16 / 64 warps (1 CTA/SM)<br><b>Lightweight RowOp:</b> up to 40+ warps standalone',
       },
+      coexec: {
+        title: 'GPU Co-Execution Granularities',
+        tag: 'Concurrency',
+        body: 'Concurrent execution of independent GPU operators falls into three granularities along the hardware hierarchy, from coarse to fine:',
+        ex: '<b>Kernel-level:</b> separate kernels on distinct CUDA streams; hardware dispatches CTAs as SMs free up<br><b>CTA-level:</b> one fused kernel assigning thread blocks to each operator by CTA index<br><b>Warp-level:</b> one fused kernel partitioning warps inside each CTA for guaranteed SM co-residency',
+      },
       cta: {
         title: 'CTA vs. Warp Concurrency',
         tag: 'Granularity',
