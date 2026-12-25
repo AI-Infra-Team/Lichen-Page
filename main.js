@@ -109,6 +109,352 @@
     requestAnimationFrame(tick);
   })();
 
+  // ------------------------------------------------------------ Section 02: Real UMM Parallel Dataflow Explorer
+  (() => {
+    const svg = $('#ummFlowSvg');
+    if (!svg) return;
+
+    const UMM_MODELS = {
+      cosmos: {
+        title: 'Inside one dual-stream block — Cosmos3-Nano (16B MoT)',
+        sub: '36 Mixture-of-Transformers layers · D = 4096 · Reasoner and Generator streams run independently and synchronize only at Shared Multimodal Attention.',
+        layerHdr: 'ONE MIXTURE-OF-TRANSFORMERS LAYER (×36 LAYERS)',
+        badge: 'Cosmos3-Nano · up to 1.50× E2E speedup',
+        encTop: ['ViT + Tokenizer', 'Image + Edit Prompt', '0.3K–10K tok'],
+        encMid: 'Shared VLM → MoT ↑↑',
+        encBot: ['3D VAE + Noise', 'Video Latents', '1.8K–111K tok'],
+        streamU: 'Reasoner stream (Understanding ↑)',
+        streamG: 'Generator stream (Diffusion ↑)',
+        attn: ['Shared', 'MM-Attn'],
+        opsU: ['RMSNorm', 'QKV', 'RoPE', 'RMSNorm', 'Gate-Up', 'SwiGLU', 'Down'],
+        opsG: ['AdaLN', 'QKV', 'RoPE', 'AdaLN', 'Gate-Up', 'SwiGLU', 'Down'],
+      },
+      univideo: {
+        title: 'Inside one dual-stream block — UniVideo (13B MMDiT)',
+        sub: '60 Dual-Stream MMDiT layers · D = 3072 · MLLM semantic conditions and 3D VAE video latents evolve along parallel streams between Joint Self-Attention.',
+        layerHdr: 'ONE DUAL-STREAM MMDIT LAYER (×60 LAYERS)',
+        badge: 'UniVideo · up to 1.30× E2E speedup',
+        encTop: ['MLLM (ViT + Text)', 'Semantic Conditions', '0.1K–3.5K tok'],
+        encMid: 'Dual-Tower → MMDiT ↑↑',
+        encBot: ['3D VAE + MLP', 'Noisy Video Latents', '0.9K–58K tok'],
+        streamU: 'Understanding stream (MLLM ↑)',
+        streamG: 'Generation stream (Video DiT ↑)',
+        attn: ['Joint', 'Self-Attn'],
+        opsU: ['LayerNorm', 'QKV', 'QK-Norm', 'LayerNorm', 'Up GEMM', 'GeLU', 'Down'],
+        opsG: ['AdaLN', 'QKV', 'QK-Norm', 'AdaLN', 'Up GEMM', 'GeLU', 'Down'],
+      },
+      qwen: {
+        title: 'Inside one dual-stream block — QwenImage (20B MMDiT)',
+        sub: '60 Dual-Stream MMDiT layers · D = 3072 · Qwen2.5-VL condition tokens and image latent patches run in parallel across independent GEMMs and norms.',
+        layerHdr: 'ONE DUAL-STREAM MMDIT LAYER (×60 LAYERS)',
+        badge: 'QwenImage · up to 1.53× E2E speedup',
+        encTop: ['Qwen2.5-VL', 'Text + Ref Image', '0.1K–2.8K tok'],
+        encMid: 'Dual-Tower → MMDiT ↑↑',
+        encBot: ['2D VAE Patchifier', 'Image Diffusion Latents', '0.9K–4.7K tok'],
+        streamU: 'Condition stream (Text / VL ↑)',
+        streamG: 'Generation stream (Image DiT ↑)',
+        attn: ['Joint', 'MM-Attn'],
+        opsU: ['RMSNorm', 'QKV', 'QK-Norm', 'RMSNorm', 'Gate-Up', 'SwiGLU', 'Down'],
+        opsG: ['AdaLN', 'QKV', 'QK-Norm', 'AdaLN', 'Gate-Up', 'SwiGLU', 'Down'],
+      },
+    };
+
+    // Operator kinds along each stream: 0:RowOp, 1:GEMM, 2:RowOp |Attn| 3:RowOp, 4:GEMM, 5:RowOp, 6:GEMM
+    const KINDS = ['sym', 'host', 'sym', 'sym', 'host', 'sym', 'host'];
+
+    // State 0 (Parallel Streams): 3 Pre-Attn cols + 4 Post-Attn cols
+    const X_SEP = [258, 352, 446, 616, 704, 792, 880];
+    const Y_TOP = 88, Y_BOT = 192;
+
+    // State 1 (Lichen Paired Graph — staggered cross-stream topological pairing into H1..H5):
+    // Pre-Attn: U0 (245) -> H1 [U1+G0] (318) -> H2 [U2+G1] (396) -> G2 (469)
+    // Post-Attn: U3 (608) -> H3 [U4+G3] (680) -> H4 [U5+G4] (756) -> H5 [U6+G5] (832) -> G6 (904)
+    const Y_MID = 140;
+    const POS_U_PAIR = [
+      [245, Y_MID],       // U0 standalone norm
+      [318, Y_MID - 18],  // U1 GEMM in H1
+      [396, Y_MID - 18],  // U2 RowOp in H2
+      [608, Y_MID],       // U3 standalone norm
+      [680, Y_MID - 18],  // U4 GEMM in H3
+      [756, Y_MID - 18],  // U5 RowOp in H4
+      [832, Y_MID - 18],  // U6 GEMM in H5
+    ];
+    const POS_G_PAIR = [
+      [318, Y_MID + 18],  // G0 RowOp in H1
+      [396, Y_MID + 18],  // G1 GEMM in H2
+      [469, Y_MID],       // G2 standalone RowOp
+      [680, Y_MID + 18],  // G3 RowOp in H3
+      [756, Y_MID + 18],  // G4 GEMM in H4
+      [832, Y_MID + 18],  // G5 RowOp in H5
+      [904, Y_MID],       // G6 standalone GEMM
+    ];
+    const HOLOS = [
+      { id: 'H1', cx: 318 },
+      { id: 'H2', cx: 396 },
+      { id: 'H3', cx: 680 },
+      { id: 'H4', cx: 756 },
+      { id: 'H5', cx: 832 },
+    ];
+
+    let curModel = 'cosmos';
+    let targetMode = 0; // 0 = parallel streams, 1 = Lichen holobionts
+    let blend = 0;      // smooth [0..1]
+    let blendFrom = 0, blendStart = 0, blending = false;
+    let autoPlay = !SHOT;
+    let hovered = false;
+    let lastSwitch = performance.now();
+
+    const card = $('#ummFlowCard');
+    const autoBtn = $('#ummAutoBtn');
+    const modeTabs = $$('[data-ufmode]');
+    const modelPills = $$('[data-umm]');
+
+    const lerpN = (a, b, t) => a + (b - a) * t;
+    const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+
+    function setMode(m, manual = false) {
+      if (manual) {
+        autoPlay = false;
+        if (autoBtn) { autoBtn.setAttribute('aria-pressed', 'false'); autoBtn.textContent = 'Paused'; }
+      }
+      modeTabs.forEach((b) => b.classList.toggle('active', +b.dataset.ufmode === m));
+      if (m === targetMode && !blending) return;
+      blendFrom = blend;
+      targetMode = m;
+      blendStart = performance.now();
+      blending = true;
+      lastSwitch = performance.now();
+    }
+
+    // Build persistent SVG DOM once so 60fps animation only updates transforms & opacities
+    svg.innerHTML = '';
+    const sTxt = (parent, x, y, str, { sz = 10, wt = 600, fill = '#232328', anc = 'middle', mono = true } = {}) => {
+      const t = el('text', {
+        x, y, fill, 'text-anchor': anc,
+        'font-family': mono ? 'IBM Plex Mono' : 'Space Grotesk',
+        'font-size': sz, 'font-weight': wt,
+      }, parent);
+      t.textContent = str;
+      return t;
+    };
+
+    // Left encoder card
+    sTxt(svg, 98, 15, 'MULTIMODAL INPUTS', { sz: 9.5, fill: '#6f6c76' });
+    el('rect', { x: 12, y: 24, width: 172, height: 226, rx: 8, fill: '#faf7f3', stroke: '#dfd8cf' }, svg);
+
+    el('rect', { x: 22, y: 36, width: 152, height: 70, rx: 6, fill: '#eef4fb', stroke: '#93c5fd' }, svg);
+    const uiEncTop0 = sTxt(svg, 98, 56, '', { sz: 11, wt: 700, fill: '#1e3a5f', mono: false });
+    const uiEncTop1 = sTxt(svg, 98, 73, '', { sz: 9.3, wt: 500, fill: '#475569' });
+    const uiEncTop2 = sTxt(svg, 98, 91, '', { sz: 9, wt: 600, fill: '#2563eb' });
+
+    el('rect', { x: 25, y: 122, width: 146, height: 22, rx: 11, fill: '#fff5ec', stroke: '#e8b796' }, svg);
+    const uiEncMid = sTxt(svg, 98, 136.5, '', { sz: 9.2, wt: 600, fill: '#b34d11' });
+
+    el('rect', { x: 22, y: 160, width: 152, height: 74, rx: 6, fill: '#f0fdfa', stroke: '#5eead4' }, svg);
+    const uiEncBot0 = sTxt(svg, 98, 181, '', { sz: 11, wt: 700, fill: '#0f766e', mono: false });
+    const uiEncBot1 = sTxt(svg, 98, 198, '', { sz: 9.3, wt: 500, fill: '#475569' });
+    const uiEncBot2 = sTxt(svg, 98, 216, '', { sz: 9, wt: 600, fill: '#0f766e' });
+
+    // Right transformer block container
+    const uiLayerHdr = sTxt(svg, 574, 15, '', { sz: 9.5, fill: '#6f6c76' });
+    el('rect', { x: 200, y: 24, width: 748, height: 226, rx: 8, fill: '#fffdfa', stroke: '#d8d0c6' }, svg);
+
+    // Zone captions
+    const uiZonePre = sTxt(svg, 355, 42, 'PRE-ATTENTION · 0 CROSS-STREAM EDGES', { sz: 9, wt: 600, fill: '#0f766e' });
+    const uiZonePost = sTxt(svg, 756, 42, 'POST-ATTENTION FFN · 0 CROSS-STREAM EDGES', { sz: 9, wt: 600, fill: '#0f766e' });
+
+    // Stream rail lines + entry curves from encoder
+    const railGroup = el('g', {}, svg);
+    const pathInU = el('path', { fill: 'none', stroke: '#60a5fa', 'stroke-width': 1.8, 'stroke-dasharray': '4 3' }, railGroup);
+    const pathInG = el('path', { fill: 'none', stroke: '#2dd4bf', 'stroke-width': 1.8, 'stroke-dasharray': '4 3' }, railGroup);
+    const railPreU = el('line', { x1: 214, y1: Y_TOP, x2: 508, y2: Y_TOP, stroke: '#93c5fd', 'stroke-width': 2 }, railGroup);
+    const railPreG = el('line', { x1: 214, y1: Y_BOT, x2: 508, y2: Y_BOT, stroke: '#5eead4', 'stroke-width': 2 }, railGroup);
+    const railPostU = el('line', { x1: 572, y1: Y_TOP, x2: 934, y2: Y_TOP, stroke: '#93c5fd', 'stroke-width': 2 }, railGroup);
+    const railPostG = el('line', { x1: 572, y1: Y_BOT, x2: 934, y2: Y_BOT, stroke: '#5eead4', 'stroke-width': 2 }, railGroup);
+    const railMergedPre = el('line', { x1: 216, y1: Y_MID, x2: 508, y2: Y_MID, stroke: '#d9621c', 'stroke-width': 2.6, opacity: 0 }, railGroup);
+    const railMergedPost = el('line', { x1: 572, y1: Y_MID, x2: 934, y2: Y_MID, stroke: '#d9621c', 'stroke-width': 2.6, opacity: 0 }, railGroup);
+
+    // Animated flowing token particles along rails
+    const particlesG = el('g', {}, svg);
+    const tokPreA = el('circle', { r: 3.8, fill: '#2563eb' }, particlesG);
+    const tokPreB = el('circle', { r: 3.8, fill: '#0d9488' }, particlesG);
+    const tokPostA = el('circle', { r: 3.8, fill: '#2563eb' }, particlesG);
+    const tokPostB = el('circle', { r: 3.8, fill: '#0d9488' }, particlesG);
+
+    // Stream labels (visible in Parallel Streams state)
+    const sepLabelsG = el('g', {}, svg);
+    const uiStreamU = sTxt(sepLabelsG, 218, 63, '', { sz: 10.5, wt: 700, fill: '#1e3a5f', anc: 'start', mono: false });
+    const uiStreamG = sTxt(sepLabelsG, 218, 228, '', { sz: 10.5, wt: 700, fill: '#0f766e', anc: 'start', mono: false });
+    sTxt(sepLabelsG, 355, 143, 'independent parallel execution', { sz: 9, wt: 500, fill: '#8e8a94' });
+    sTxt(sepLabelsG, 756, 143, 'independent parallel execution', { sz: 9, wt: 500, fill: '#8e8a94' });
+
+    // Merged state callout label
+    const mergedLabelG = el('g', { opacity: 0 }, svg);
+    sTxt(mergedLabelG, 357, 78, '2 CROSS-STREAM HOLOBIONTS', { sz: 9.2, wt: 700, fill: '#b34d11' });
+    sTxt(mergedLabelG, 756, 78, '3 CROSS-STREAM HOLOBIONTS', { sz: 9.2, wt: 700, fill: '#b34d11' });
+    sTxt(mergedLabelG, 574, 234, '10 / 14 block kernels paired across streams · 100% topological dependencies preserved', { sz: 9.5, wt: 600, fill: '#9a3412' });
+
+    // Holobiont amber capsules (H1..H5)
+    const holoCapsG = el('g', { opacity: 0 }, svg);
+    HOLOS.forEach((h) => {
+      el('rect', {
+        x: h.cx - 35, y: Y_MID - 38, width: 70, height: 76, rx: 9,
+        fill: '#fff5ec', stroke: '#d9621c', 'stroke-width': 1.8,
+      }, holoCapsG);
+      sTxt(holoCapsG, h.cx, Y_MID - 43, h.id, { sz: 9.5, wt: 700, fill: '#b34d11' });
+    });
+
+    // Central Joint Attention Synchronization Barrier (x = 508..572)
+    const attnG = el('g', {}, svg);
+    el('rect', { x: 508, y: 54, width: 64, height: 174, rx: 7, fill: '#eef2ff', stroke: '#6366f1', 'stroke-width': 1.5 }, attnG);
+    const uiAttn0 = sTxt(attnG, 540, 128, '', { sz: 10.5, wt: 700, fill: '#312e81', mono: false });
+    const uiAttn1 = sTxt(attnG, 540, 143, '', { sz: 10.5, wt: 700, fill: '#312e81', mono: false });
+    sTxt(attnG, 540, 162, 'SYNC', { sz: 8.5, wt: 700, fill: '#4f46e5' });
+
+    // 14 operator pill nodes (7 top stream + 7 bottom stream)
+    const pillsU = [], pillsG = [];
+    for (let i = 0; i < 7; i++) {
+      const makePill = (kind) => {
+        const g = el('g', {}, svg);
+        const isHost = kind === 'host';
+        const rect = el('rect', {
+          x: -30, y: -14, width: 60, height: 28, rx: 5,
+          fill: isHost ? '#3b74b8' : '#0d9488',
+          stroke: '#ffffff', 'stroke-width': 1,
+        }, g);
+        const label = sTxt(g, 0, 3.5, '', { sz: 9.2, wt: 600, fill: '#ffffff' });
+        return { g, rect, label };
+      };
+      pillsU.push(makePill(KINDS[i]));
+      pillsG.push(makePill(KINDS[i]));
+    }
+
+    function applyModelCopy() {
+      const m = UMM_MODELS[curModel];
+      $('#ummTitle').textContent = m.title;
+      $('#ummSub').textContent = m.sub;
+      $('#ummBadge').textContent = m.badge;
+      uiLayerHdr.textContent = m.layerHdr;
+      uiEncTop0.textContent = m.encTop[0];
+      uiEncTop1.textContent = m.encTop[1];
+      uiEncTop2.textContent = m.encTop[2];
+      uiEncMid.textContent = m.encMid;
+      uiEncBot0.textContent = m.encBot[0];
+      uiEncBot1.textContent = m.encBot[1];
+      uiEncBot2.textContent = m.encBot[2];
+      uiStreamU.textContent = m.streamU;
+      uiStreamG.textContent = m.streamG;
+      uiAttn0.textContent = m.attn[0];
+      uiAttn1.textContent = m.attn[1];
+      for (let i = 0; i < 7; i++) {
+        pillsU[i].label.textContent = m.opsU[i];
+        pillsG[i].label.textContent = m.opsG[i];
+      }
+    }
+
+    function renderFrame(now) {
+      if (autoPlay && !hovered && !blending && now - lastSwitch > 3600) {
+        setMode(targetMode === 0 ? 1 : 0, false);
+      }
+      if (blending) {
+        const u = Math.min(1, (now - blendStart) / 680);
+        blend = lerpN(blendFrom, targetMode, ease(u));
+        if (u >= 1) { blend = targetMode; blending = false; lastSwitch = now; }
+      }
+
+      const b = blend;
+      sepLabelsG.setAttribute('opacity', Math.max(0, 1 - b * 2.1).toFixed(3));
+      mergedLabelG.setAttribute('opacity', Math.max(0, (b - 0.45) / 0.55).toFixed(3));
+      holoCapsG.setAttribute('opacity', Math.max(0, (b - 0.35) / 0.65).toFixed(3));
+
+      uiZonePre.textContent = b > 0.5 ? 'PRE-ATTENTION · PAIRED INTO HOLOBIONTS' : 'PRE-ATTENTION · 0 CROSS-STREAM EDGES';
+      uiZonePost.textContent = b > 0.5 ? 'POST-ATTENTION FFN · PAIRED INTO HOLOBIONTS' : 'POST-ATTENTION FFN · 0 CROSS-STREAM EDGES';
+      uiZonePre.setAttribute('fill', b > 0.5 ? '#b34d11' : '#0f766e');
+      uiZonePost.setAttribute('fill', b > 0.5 ? '#b34d11' : '#0f766e');
+
+      const curYU = lerpN(Y_TOP, Y_MID, b);
+      const curYG = lerpN(Y_BOT, Y_MID, b);
+      pathInU.setAttribute('d', `M 174 71 C 194 71, 194 ${curYU.toFixed(1)}, 216 ${curYU.toFixed(1)}`);
+      pathInG.setAttribute('d', `M 174 197 C 194 197, 194 ${curYG.toFixed(1)}, 216 ${curYG.toFixed(1)}`);
+      pathInU.setAttribute('stroke', b > 0.5 ? '#d9621c' : '#60a5fa');
+      pathInG.setAttribute('stroke', b > 0.5 ? '#d9621c' : '#2dd4bf');
+
+      const sepRailOp = Math.max(0, 1 - b * 1.4).toFixed(3);
+      railPreU.setAttribute('opacity', sepRailOp);
+      railPreG.setAttribute('opacity', sepRailOp);
+      railPostU.setAttribute('opacity', sepRailOp);
+      railPostG.setAttribute('opacity', sepRailOp);
+      const mRailOp = Math.max(0, (b - 0.3) / 0.7).toFixed(3);
+      railMergedPre.setAttribute('opacity', mRailOp);
+      railMergedPost.setAttribute('opacity', mRailOp);
+
+      // Interpolate all 14 operator pills
+      for (let i = 0; i < 7; i++) {
+        const ux = lerpN(X_SEP[i], POS_U_PAIR[i][0], b);
+        const uy = lerpN(Y_TOP, POS_U_PAIR[i][1], b);
+        const gx = lerpN(X_SEP[i], POS_G_PAIR[i][0], b);
+        const gy = lerpN(Y_BOT, POS_G_PAIR[i][1], b);
+        const w = lerpN(68, 58, b);
+        const h = lerpN(32, 26, b);
+
+        pillsU[i].g.setAttribute('transform', `translate(${ux.toFixed(1)} ${uy.toFixed(1)})`);
+        pillsU[i].rect.setAttribute('x', (-w / 2).toFixed(1));
+        pillsU[i].rect.setAttribute('y', (-h / 2).toFixed(1));
+        pillsU[i].rect.setAttribute('width', w.toFixed(1));
+        pillsU[i].rect.setAttribute('height', h.toFixed(1));
+
+        pillsG[i].g.setAttribute('transform', `translate(${gx.toFixed(1)} ${gy.toFixed(1)})`);
+        pillsG[i].rect.setAttribute('x', (-w / 2).toFixed(1));
+        pillsG[i].rect.setAttribute('y', (-h / 2).toFixed(1));
+        pillsG[i].rect.setAttribute('width', w.toFixed(1));
+        pillsG[i].rect.setAttribute('height', h.toFixed(1));
+      }
+
+      // Flowing stream particles (continuous left -> Joint Attn -> right)
+      const ph1 = ((now * 0.00042) % 1);
+      const ph2 = (((now * 0.00042) + 0.5) % 1);
+      const preX1 = lerpN(216, 506, ph1), postX1 = lerpN(574, 932, ph2);
+      tokPreA.setAttribute('cx', preX1.toFixed(1));
+      tokPreA.setAttribute('cy', curYU.toFixed(1));
+      tokPreB.setAttribute('cx', preX1.toFixed(1));
+      tokPreB.setAttribute('cy', curYG.toFixed(1));
+      tokPostA.setAttribute('cx', postX1.toFixed(1));
+      tokPostA.setAttribute('cy', curYU.toFixed(1));
+      tokPostB.setAttribute('cx', postX1.toFixed(1));
+      tokPostB.setAttribute('cy', curYG.toFixed(1));
+      const pColA = b > 0.5 ? '#d9621c' : '#2563eb';
+      const pColB = b > 0.5 ? '#d9621c' : '#0d9488';
+      tokPreA.setAttribute('fill', pColA);
+      tokPostA.setAttribute('fill', pColA);
+      tokPreB.setAttribute('fill', pColB);
+      tokPostB.setAttribute('fill', pColB);
+
+      if (!SHOT) requestAnimationFrame(renderFrame);
+    }
+
+    modeTabs.forEach((btn) => btn.addEventListener('click', () => setMode(+btn.dataset.ufmode, true)));
+    modelPills.forEach((btn) => btn.addEventListener('click', () => {
+      curModel = btn.dataset.umm;
+      modelPills.forEach((x) => x.classList.toggle('active', x === btn));
+      applyModelCopy();
+    }));
+    if (autoBtn) {
+      autoBtn.addEventListener('click', () => {
+        autoPlay = !autoPlay;
+        autoBtn.setAttribute('aria-pressed', String(autoPlay));
+        autoBtn.textContent = autoPlay ? 'Auto' : 'Paused';
+        if (autoPlay) setMode(targetMode === 0 ? 1 : 0, false);
+      });
+    }
+    if (card) {
+      card.addEventListener('mouseenter', () => { hovered = true; });
+      card.addEventListener('mouseleave', () => { hovered = false; lastSwitch = performance.now(); });
+    }
+
+    applyModelCopy();
+    renderFrame(performance.now());
+  })();
+
   // ------------------------------------------------------------ Section 03: Interactive Symbiosis & SM Pipeline Simulator
   const HOLO_WORKLOADS = {
     qwen: {
@@ -408,9 +754,9 @@
     }
   }
 
-  $$('.wk-pill').forEach((b) => b.addEventListener('click', () => {
+  $$('#holoDemo .wk-pill').forEach((b) => b.addEventListener('click', () => {
     curWk = b.dataset.wk;
-    $$('.wk-pill').forEach((x) => x.classList.toggle('active', x === b));
+    $$('#holoDemo .wk-pill').forEach((x) => x.classList.toggle('active', x === b));
     drawHoloDemo(true);
   }));
   $$('#holoDemo .tab').forEach((b) => b.addEventListener('click', () => {

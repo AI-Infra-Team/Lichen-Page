@@ -71,7 +71,7 @@
               <span class="rec"><i class="rec-dot"></i>EXPERIMENT REPLAY</span>
               <span>COSMOS3 &middot; UNIVIDEO &middot; QWENIMAGE</span>
             </div>
-            <video id="heroVideo" src="media/lichen-comparison.mp4" poster="media/lichen-comparison-poster.jpg" controls playsinline preload="metadata"></video>
+            <video id="heroVideo" src="media/lichen-comparison.mp4?v=4" poster="media/lichen-comparison-poster.jpg?v=2" controls playsinline preload="metadata"></video>
             <figcaption class="media-chrome bot mono">
               <span>Sequential &middot; NanoFlow &middot; POD-Attention &middot; HFuse</span>
               <span class="arrow">&rarr;</span>
@@ -119,8 +119,47 @@
       <div class="eyebrow reveal"><span>02 / The challenge</span><span>Complementary hardware. Detrimental interference.</span></div>
       <h2 class="h2 reveal">Why blind kernel concurrency <em>backfires</em> on modern GPUs.</h2>
       <div class="two-col reveal">
-        <p class="lead"><span class="term" tabindex="0" role="button" data-term="umm">Unified multimodal models</span> (UniVideo, QwenImage, Cosmos3) process understanding and generation along <strong>parallel dataflows</strong> that interact only at joint-attention fusion points. Between fusion points, compute-heavy matrix projections and memory-bound row operators have zero data dependency.</p>
+        <p class="lead"><span class="term" tabindex="0" role="button" data-term="umm">Unified multimodal models</span> (Cosmos3, UniVideo, QwenImage) process understanding and generation along <strong>parallel dataflows</strong> that interact only at joint-attention fusion points. Between fusion points, compute-heavy matrix projections and memory-bound row operators have zero data dependency.</p>
         <p class="muted">A Hopper GEMM keeps tensor pipes <strong>66–93%</strong> busy while drawing only 20–31% of DRAM bandwidth at <span class="term" tabindex="0" role="button" data-term="occupancy">19–25% warp occupancy</span>; row operators (RMSNorm, RoPE, SwiGLU, AdaLN) touch 0% of tensor cores while streaming at <strong>42–66%</strong> of DRAM bandwidth. Yet existing co-execution schemes routinely degrade one or both kernels.</p>
+      </div>
+
+      <!-- Interactive & animated real-UMM parallel dataflow explorer -->
+      <div class="umm-card reveal" id="ummFlowCard">
+        <div class="dp-top">
+          <div>
+            <p class="mono-label accent">Real UMM Architecture &middot; Parallel Dataflows (&uarr;&uarr;)</p>
+            <h3 class="dp-title" id="ummTitle">Inside one dual-stream block — Cosmos3-Nano (16B MoT)</h3>
+            <p class="dp-sub" id="ummSub">36 Mixture-of-Transformers layers &middot; D = 4096 &middot; Reasoner and Generator streams run independently and synchronize only at Shared Multimodal Attention.</p>
+          </div>
+          <div class="dp-controls">
+            <div class="dp-tabs" role="tablist" aria-label="Parallel dataflow view">
+              <button type="button" class="dp-tab active" data-ufmode="0">1 &middot; Parallel streams</button>
+              <button type="button" class="dp-tab" data-ufmode="1">2 &middot; Lichen holobionts</button>
+            </div>
+            <button type="button" class="btn-sm dp-auto" id="ummAutoBtn" aria-pressed="true">Auto</button>
+          </div>
+        </div>
+
+        <div class="workload-row umm-models" role="group" aria-label="Representative UMM architecture">
+          <span class="workload-lbl">Real UMM:</span>
+          <button type="button" class="wk-pill active" data-umm="cosmos">Cosmos3-Nano &middot; 16B MoT</button>
+          <button type="button" class="wk-pill" data-umm="univideo">UniVideo &middot; 13B MMDiT</button>
+          <button type="button" class="wk-pill" data-umm="qwen">QwenImage &middot; 20B MMDiT</button>
+        </div>
+
+        <div class="dp-stage umm-stage">
+          <svg id="ummFlowSvg" viewBox="0 0 960 264" role="img" aria-label="Animated parallel dataflows in a real unified multimodal model and how Lichen pairs cross-stream operators into holobionts"></svg>
+        </div>
+
+        <div class="dp-foot">
+          <div class="dp-legend">
+            <span><i class="sw l-host"></i>Compute GEMM (Tensor Cores)</span>
+            <span><i class="sw l-sym"></i>Memory RowOp (DRAM)</span>
+            <span><i class="sw sw-sync"></i>Joint Attention (only sync point)</span>
+            <span><i class="sw l-lich"></i>Cross-stream Holobiont</span>
+          </div>
+          <span class="dp-badge mono" id="ummBadge">Cosmos3-Nano &middot; up to 1.50&times; E2E speedup</span>
+        </div>
       </div>
 
       <div class="cards3">
@@ -419,25 +458,25 @@
       <div class="eyebrow reveal"><span>05 / System in motion</span><span>Measured on H100 GPUs.</span></div>
       <h2 class="h2 reveal">Lichen <em>in motion</em>.</h2>
       <div class="showcase">
-        <article class="show-card reveal" data-seek="11.6">
+        <article class="show-card reveal" data-seek="5.8">
           <div class="show-media">
-            <video src="media/clip-holobiont.mp4" poster="media/clip-holobiont.jpg" autoplay muted loop playsinline></video>
+            <video src="media/clip-holobiont.mp4?v=2" poster="media/clip-holobiont.jpg?v=2" autoplay muted loop playsinline></video>
             <span class="show-play">Watch chapter &rarr;</span>
           </div>
-          <h3>Inside one SM</h3>
-          <p>Tensor cores and DRAM streaming run concurrently instead of taking turns — turning a 0.87&times; naive fusion slowdown into a 1.38&times; speedup.</p>
+          <h3>Two streams as one</h3>
+          <p>Parallel understanding and generation streams merge into co-executed holobionts — firing tensor cores and DRAM together in one pass.</p>
         </article>
-        <article class="show-card reveal" data-seek="35.1">
+        <article class="show-card reveal" data-seek="24.0">
           <div class="show-media">
-            <video src="media/clip-adapt.mp4" poster="media/clip-adapt.jpg" autoplay muted loop playsinline></video>
+            <video src="media/clip-adapt.mp4?v=4" poster="media/clip-adapt.jpg?v=4" autoplay muted loop playsinline></video>
             <span class="show-play">Watch chapter &rarr;</span>
           </div>
           <h3>Adaptive granularity</h3>
-          <p>As multimodal steps shift from 13K image tokens to 103K video tokens, each holobiont switches between Warp, CTA, and Stream co-execution.</p>
+          <p>As multimodal steps shift from 14K image tokens to 103K video tokens, each holobiont switches between Warp, CTA, and Stream co-execution.</p>
         </article>
-        <article class="show-card reveal" data-seek="49.6">
+        <article class="show-card reveal" data-seek="34.2">
           <div class="show-media">
-            <video src="media/clip-models.mp4" poster="media/clip-models.jpg" autoplay muted loop playsinline></video>
+            <video src="media/clip-models.mp4?v=2" poster="media/clip-models.jpg?v=2" autoplay muted loop playsinline></video>
             <span class="show-play">Watch chapter &rarr;</span>
           </div>
           <h3>5 UMMs up to 64B</h3>
